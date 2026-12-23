@@ -60,12 +60,13 @@ jobs:
           if [[ -w /dev/kvm ]]; then
             "${emu[@]}" > emulator.log 2>&1 &
           elif [[ -c /dev/kvm && $(stat -c %G /dev/kvm) == kvm ]]; then
-            sudo -u "$USER" -g kvm env HOME="$HOME" ANDROID_HOME="$ANDROID_HOME" "${emu[@]}" > emulator.log 2>&1 &
+            # Solo el proceso del emulador usa el grupo kvm. No se modifican usuarios ni permisos de archivos.
+            sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm --init-groups --no-new-privs env USER="$USER" HOME="$HOME" ANDROID_HOME="$ANDROID_HOME" ANDROID_SDK_ROOT="$ANDROID_HOME" "${emu[@]}" > emulator.log 2>&1 &
           else
             "${emu[@]}" -accel off > emulator.log 2>&1 &
           fi
           pid=$!
-          trap 'adb emu kill || true' EXIT
+          trap 'if [[ $? -ne 0 ]]; then tail -25 emulator.log; adb logcat -d -t 180 AndroidRuntime:E chromium:E "*:S" || true; fi; adb emu kill || true' EXIT
           for n in {1..150}; do
             if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
             if ! kill -0 "$pid" 2>/dev/null; then tail -40 emulator.log; exit 1; fi
@@ -82,7 +83,11 @@ jobs:
           adb shell am start -W -n co.nexus.personal/.MainActivity | grep 'Status: ok'
           sleep 8
           adb shell pidof co.nexus.personal
-          adb shell uiautomator dump /sdcard/pantalla.xml
-          adb shell cat /sdcard/pantalla.xml > pantalla.xml
+          for intento in {1..5}; do
+            adb shell uiautomator dump /sdcard/pantalla.xml || true
+            adb shell cat /sdcard/pantalla.xml > pantalla.xml || true
+            if grep -q 'Tu panorama' pantalla.xml; then break; fi
+            sleep 2
+          done
           grep -q 'Tu panorama' pantalla.xml
           echo 'Inicio de Nexus Personal 1.1.1 verificado'
