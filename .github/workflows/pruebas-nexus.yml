@@ -1,0 +1,88 @@
+name: Verificar descargas de Nexus
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions: {}
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'v1.3.0-preview'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Nexus-Work-Suite
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://github.com/andresleonvabogado-blip/nexus-work-suite/releases/download/v1.3.0-preview/Nexus-Work-Suite-Windows-x64-1.3.0-preview.zip' -OutFile Nexus-Work-Suite.zip
+          if ((Get-FileHash Nexus-Work-Suite.zip -Algorithm SHA256).Hash -ne '7452461632434ac2dad1f013aebf43a1ceea640ea9ec55d4040ee6dd2afddcb8') {
+            throw 'Descarga distinta del paquete verificado'
+          }
+          Expand-Archive Nexus-Work-Suite.zip -DestinationPath extraido-1
+          Set-Location extraido-1/Nexus-Work-Suite
+          & ./runtime/python.exe ./app/pruebas.py
+          if ($LASTEXITCODE -ne 0) { throw 'Fallo en la prueba del paquete' }
+      - name: Nexus-Deep-Focus
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://github.com/andresleonvabogado-blip/nexus-deep-focus/releases/download/v1.3.0/Nexus-Deep-Focus-Windows-x64-1.3.0.zip' -OutFile Nexus-Deep-Focus.zip
+          if ((Get-FileHash Nexus-Deep-Focus.zip -Algorithm SHA256).Hash -ne 'f0d9219459fc187785c57470a80c4daba8bbf056d588d78c9c2d08a53ccfc236') {
+            throw 'Descarga distinta del paquete verificado'
+          }
+          Expand-Archive Nexus-Deep-Focus.zip -DestinationPath extraido-2
+          Set-Location extraido-2/Nexus-Deep-Focus
+          & ./runtime/python.exe ./app/pruebas.py
+          if ($LASTEXITCODE -ne 0) { throw 'Fallo en la prueba del paquete' }
+  android:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'v1.3.0-preview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validar ambas descargas de Android
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 -o anterior.apk 'https://github.com/andresleonvabogado-blip/nexus-personal-downloads/releases/download/v1.0.1/Nexus-Personal-1.0.1.apk'
+          curl -fLsS --retry 3 -o nueva.apk 'https://github.com/andresleonvabogado-blip/nexus-personal-downloads/releases/download/v1.1.1/Nexus-Personal-1.1.1.apk'
+          echo '806ab13e530816239b527f7190f16d8aa30c119bdf06ed893021edcafe1fe233  anterior.apk' | sha256sum -c -
+          echo '6422ad74a5b993342029e239d3059f002c06e0f82108aabb144f9a3ebeac6cff  nueva.apk' | sha256sum -c -
+      - name: Instalar, actualizar sin desinstalar y comprobar el arranque
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          image='system-images;android-30;google_apis;x86_64'
+          sdkmanager "$image" </dev/null
+          echo no | avdmanager create avd -n nexus -k "$image" --force
+          adb start-server
+          emu=("$ANDROID_HOME/emulator/emulator" -avd nexus -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics)
+          if [[ -w /dev/kvm ]]; then
+            "${emu[@]}" > emulator.log 2>&1 &
+          elif [[ -c /dev/kvm && $(stat -c %G /dev/kvm) == kvm ]]; then
+            sudo -u "$USER" -g kvm env HOME="$HOME" ANDROID_HOME="$ANDROID_HOME" "${emu[@]}" > emulator.log 2>&1 &
+          else
+            "${emu[@]}" -accel off > emulator.log 2>&1 &
+          fi
+          pid=$!
+          trap 'adb emu kill || true' EXIT
+          for n in {1..150}; do
+            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then tail -40 emulator.log; exit 1; fi
+            sleep 3
+          done
+          adb shell getprop sys.boot_completed | grep 1
+          adb shell input keyevent 82
+          adb install anterior.apk
+          adb shell am start -W -n co.nexus.personal/.MainActivity | grep 'Status: ok'
+          sleep 5
+          adb shell am force-stop co.nexus.personal
+          adb install -r nueva.apk
+          adb shell dumpsys package co.nexus.personal | grep -F 'versionName=1.1.1'
+          adb shell am start -W -n co.nexus.personal/.MainActivity | grep 'Status: ok'
+          sleep 8
+          adb shell pidof co.nexus.personal
+          adb shell uiautomator dump /sdcard/pantalla.xml
+          adb shell cat /sdcard/pantalla.xml > pantalla.xml
+          grep -q 'Tu panorama' pantalla.xml
+          echo 'Inicio de Nexus Personal 1.1.1 verificado'
