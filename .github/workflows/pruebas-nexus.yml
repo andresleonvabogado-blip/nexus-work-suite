@@ -54,19 +54,28 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           image='system-images;android-30;google_apis;x86_64'
           sdkmanager "$image" </dev/null
-          echo no | avdmanager create avd -n nexus -k "$image" --force
+          export ANDROID_USER_HOME="$RUNNER_TEMP/nexus-android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n nexus -k "$image" --force -p "$ANDROID_AVD_HOME/nexus.avd"
+          test -s "$ANDROID_AVD_HOME/nexus.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/nexus.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/nexus.avd\ntarget=android-30\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/nexus.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx nexus
           adb start-server
           emu=("$ANDROID_HOME/emulator/emulator" -avd nexus -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics)
           if [[ -w /dev/kvm ]]; then
             "${emu[@]}" > emulator.log 2>&1 &
           elif [[ -c /dev/kvm && $(stat -c %G /dev/kvm) == kvm ]]; then
             # Solo el proceso del emulador usa el grupo kvm. No se modifican usuarios ni permisos de archivos.
-            sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm --init-groups --no-new-privs env USER="$USER" HOME="$HOME" ANDROID_HOME="$ANDROID_HOME" ANDROID_SDK_ROOT="$ANDROID_HOME" "${emu[@]}" > emulator.log 2>&1 &
+            sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm --init-groups --no-new-privs env USER="$USER" HOME="$HOME" ANDROID_HOME="$ANDROID_HOME" ANDROID_SDK_ROOT="$ANDROID_HOME" ANDROID_USER_HOME="$ANDROID_USER_HOME" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" ANDROID_EMULATOR_HOME="$ANDROID_EMULATOR_HOME" "${emu[@]}" > emulator.log 2>&1 &
           else
             "${emu[@]}" -accel off > emulator.log 2>&1 &
           fi
           pid=$!
-          trap 'if [[ $? -ne 0 ]]; then tail -25 emulator.log; adb logcat -d -t 180 AndroidRuntime:E chromium:E "*:S" || true; fi; adb emu kill || true' EXIT
+          trap 'if [[ $? -ne 0 ]]; then tail -25 emulator.log; timeout 6 adb logcat -d -t 180 AndroidRuntime:E chromium:E "*:S" || true; fi; timeout 6 adb emu kill || true' EXIT
           for n in {1..150}; do
             if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
             if ! kill -0 "$pid" 2>/dev/null; then tail -40 emulator.log; exit 1; fi
@@ -89,5 +98,33 @@ jobs:
             if grep -q 'Tu panorama' pantalla.xml; then break; fi
             sleep 2
           done
-          grep -q 'Tu panorama' pantalla.xml
+          grep -q 'Tu panorama' pantalla.xml || { cut -c1-1200 pantalla.xml; exit 1; }
           echo 'Inicio de Nexus Personal 1.1.1 verificado'
+          python3 - <<'PY'
+          import re, subprocess, time, xml.etree.ElementTree as ET
+          def adb(*args):
+              return subprocess.check_output(['adb', 'shell', *args], timeout=22)
+          def find(label):
+              for n in range(4):
+                  time.sleep(1)
+                  adb('uiautomator','dump','/sdcard/nexus.xml')
+                  root = ET.fromstring(adb('cat','/sdcard/nexus.xml'))
+                  nodes = list(root.iter('node'))
+                  for a in nodes:
+                      if label in (a.get('text','')+' '+a.get('content-desc','')):
+                          x,y,r,b = map(int,re.findall(r'-?\d+',a.get('bounds')))
+                          if r>x and b>y:
+                              print('Visible',label)
+                              return str((x+r)//2),str((y+b)//2)
+                  print('Pantalla de prueba',[(a.get('class','').split('.')[-1],a.get('text','')[:36]) for a in nodes[:32]])
+                  if n==1:
+                      w,h=map(int,re.findall(rb'\d+',adb('wm','size'))[:2])
+                      adb('input','swipe',str(w//2),str(h*7//10),str(w//2),str(h*3//10),'450')
+              raise AssertionError('No se ve '+label)
+          for label in ('Inversiones','Registrar inversión'):
+              adb('input','tap',*find(label))
+          find('Capital invertido en COP')
+          tree=adb('cat','/sdcard/nexus.xml').decode().lower()
+          assert 'descuento de deuda' not in tree and 'pago de deuda' not in tree
+          print('PASS Inversiones abre el formulario de inversión en COP')
+          PY
