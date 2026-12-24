@@ -40,6 +40,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'v1.3.0-preview'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34]
+    env:
+      API: ${{ matrix.api }}
     steps:
       - name: Validar ambas descargas de Android
         run: |
@@ -52,8 +58,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          image='system-images;android-30;google_apis;x86_64'
-          sdkmanager "$image" </dev/null
+          image="system-images;android-$API;google_apis;x86_64"
+          sdkmanager "$image" "build-tools;35.0.0" "platforms;android-35" </dev/null
           export ANDROID_USER_HOME="$RUNNER_TEMP/nexus-android"
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
           export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
@@ -61,11 +67,11 @@ jobs:
           echo no | avdmanager create avd -n nexus -k "$image" --force -p "$ANDROID_AVD_HOME/nexus.avd"
           test -s "$ANDROID_AVD_HOME/nexus.avd/config.ini"
           if [[ ! -s "$ANDROID_AVD_HOME/nexus.ini" ]]; then
-            printf 'avd.ini.encoding=UTF-8\npath=%s/nexus.avd\ntarget=android-30\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/nexus.ini"
+            printf 'avd.ini.encoding=UTF-8\npath=%s/nexus.avd\ntarget=android-%s\n' "$ANDROID_AVD_HOME" "$API" > "$ANDROID_AVD_HOME/nexus.ini"
           fi
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx nexus
           adb start-server
-          emu=("$ANDROID_HOME/emulator/emulator" -avd nexus -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics)
+          emu=("$ANDROID_HOME/emulator/emulator" -avd nexus -skin 720x1280 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics)
           if [[ -w /dev/kvm ]]; then
             "${emu[@]}" > emulator.log 2>&1 &
           elif [[ -c /dev/kvm && $(stat -c %G /dev/kvm) == kvm ]]; then
@@ -75,7 +81,7 @@ jobs:
             "${emu[@]}" -accel off > emulator.log 2>&1 &
           fi
           pid=$!
-          trap 'if [[ $? -ne 0 ]]; then tail -25 emulator.log; timeout 6 adb logcat -d -t 180 AndroidRuntime:E chromium:E "*:S" || true; fi; timeout 6 adb emu kill || true' EXIT
+          trap 'if [[ $? -ne 0 ]]; then tail -25 emulator.log; timeout 6 adb logcat -d AndroidRuntime:E chromium:I "*:S" | tail -30 || true; fi; timeout 6 adb emu kill || true' EXIT
           for n in {1..150}; do
             if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
             if ! kill -0 "$pid" 2>/dev/null; then tail -40 emulator.log; exit 1; fi
@@ -92,39 +98,83 @@ jobs:
           adb shell am start -W -n co.nexus.personal/.MainActivity | grep 'Status: ok'
           sleep 8
           adb shell pidof co.nexus.personal
-          for intento in {1..5}; do
-            adb shell uiautomator dump /sdcard/pantalla.xml || true
-            adb shell cat /sdcard/pantalla.xml > pantalla.xml || true
-            if grep -q 'Tu panorama' pantalla.xml; then break; fi
-            sleep 2
-          done
-          grep -q 'Tu panorama' pantalla.xml || { cut -c1-1200 pantalla.xml; exit 1; }
-          echo 'Inicio de Nexus Personal 1.1.1 verificado'
-          python3 - <<'PY'
-          import re, subprocess, time, xml.etree.ElementTree as ET
-          def adb(*args):
-              return subprocess.check_output(['adb', 'shell', *args], timeout=22)
-          def find(label):
-              for n in range(4):
-                  time.sleep(1)
-                  adb('uiautomator','dump','/sdcard/nexus.xml')
-                  root = ET.fromstring(adb('cat','/sdcard/nexus.xml'))
-                  nodes = list(root.iter('node'))
-                  for a in nodes:
-                      if label in (a.get('text','')+' '+a.get('content-desc','')):
-                          x,y,r,b = map(int,re.findall(r'-?\d+',a.get('bounds')))
-                          if r>x and b>y:
-                              print('Visible',label)
-                              return str((x+r)//2),str((y+b)//2)
-                  print('Pantalla de prueba',[(a.get('class','').split('.')[-1],a.get('text','')[:36]) for a in nodes[:32]])
-                  if n==1:
-                      w,h=map(int,re.findall(rb'\d+',adb('wm','size'))[:2])
-                      adb('input','swipe',str(w//2),str(h*7//10),str(w//2),str(h*3//10),'450')
-              raise AssertionError('No se ve '+label)
-          for label in ('Inversiones','Registrar inversión'):
-              adb('input','tap',*find(label))
-          find('Capital invertido en COP')
-          tree=adb('cat','/sdcard/nexus.xml').decode().lower()
-          assert 'descuento de deuda' not in tree and 'pago de deuda' not in tree
-          print('PASS Inversiones abre el formulario de inversión en COP')
-          PY
+          adb shell am force-stop co.nexus.personal
+          adb shell dumpsys webviewupdate | grep 'Current WebView' || true
+          cat > Check.java <<'JAVA'
+          package co.nexus.validacion;
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.*;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          public class Check extends Instrumentation {
+            UiAutomation ui;
+            StringBuilder screen;
+            public void onCreate(Bundle b) { super.onCreate(b); start(); }
+            AccessibilityNodeInfo search(AccessibilityNodeInfo node, String label, int depth) {
+              if (node == null || depth > 32) return null;
+              String s = node.getText()+" "+node.getContentDescription();
+              if(screen.length()<1200) screen.append(node.getClassName()+" "+s+" | ");
+              if(s.contains(label)) return node;
+              for(int i=0;i<node.getChildCount();i++) {
+                AccessibilityNodeInfo hit=search(node.getChild(i),label,depth+1);
+                if(hit!=null) return hit;
+              }
+              return null;
+            }
+            AccessibilityNodeInfo visible(String label) {
+              for(int i=0;i<20;i++) {
+                SystemClock.sleep(650);
+                screen=new StringBuilder();
+                AccessibilityNodeInfo n=search(ui.getRootInActiveWindow(),label,0);
+                if(n!=null) return n;
+              }
+              throw new AssertionError(label+" ausente. "+screen);
+            }
+            void tap(String label) {
+              for(AccessibilityNodeInfo n=visible(label);n!=null;n=n.getParent())
+                if(n.isClickable() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
+              throw new AssertionError("No se pudo tocar "+label+" "+screen);
+            }
+            public void onStart() {
+              Bundle b=new Bundle();
+              try {
+                ui=getUiAutomation();
+                Intent intent=new Intent(Intent.ACTION_MAIN).setClassName("co.nexus.personal","co.nexus.personal.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+                visible("Tu panorama");
+                tap("Inversiones");
+                tap("Registrar inversión");
+                visible("Capital invertido en COP");
+                visible("Valor actual en COP");
+                screen=new StringBuilder();
+                if(search(ui.getRootInActiveWindow(),"deuda",0)!=null) throw new AssertionError("El formulario mezcla deudas");
+                b.putString("resultado","PASS Nexus Personal 1.1.1 - Inversiones - capital y valor actual en COP");
+                finish(Activity.RESULT_OK,b);
+              } catch(Throwable err) {
+                b.putString("fallo",err.toString());
+                finish(Activity.RESULT_CANCELED,b);
+              }
+            }
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="co.nexus.validacion">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="30"/>
+            <application android:allowBackup="false"/>
+            <instrumentation android:name=".Check" android:targetPackage="co.nexus.validacion"/>
+          </manifest>
+          XML
+          # El ejecutor de prueba tiene un identificador y una firma efímera propios.
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir -p classes
+          javac -source 8 -target 8 -encoding UTF-8 -classpath "$jar" -d classes Check.java
+          d8 --lib "$jar" --min-api 26 --output . classes/co/nexus/validacion/Check.class
+          aapt2 link -I "$jar" --manifest AndroidManifest.xml -o test.apk
+          zip -q test.apk classes.dex
+          zipalign -f 4 test.apk runner.apk
+          keytool -genkeypair -keystore "$RUNNER_TEMP/runner.p12" -alias test -keyalg RSA -dname 'CN=Prueba local' -storepass android -validity 1
+          apksigner sign --ks "$RUNNER_TEMP/runner.p12" --ks-pass pass:android runner.apk
+          adb install runner.apk
+          adb shell am instrument -w co.nexus.validacion/.Check | tee resultado.txt
+          grep -F 'resultado=PASS Nexus Personal 1.1.1' resultado.txt
