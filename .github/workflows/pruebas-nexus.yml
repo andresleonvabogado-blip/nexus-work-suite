@@ -54,7 +54,7 @@ jobs:
           curl -fLsS --retry 3 -o nueva.apk 'https://github.com/andresleonvabogado-blip/nexus-personal-downloads/releases/download/v1.1.1/Nexus-Personal-1.1.1.apk'
           echo '806ab13e530816239b527f7190f16d8aa30c119bdf06ed893021edcafe1fe233  anterior.apk' | sha256sum -c -
           echo '6422ad74a5b993342029e239d3059f002c06e0f82108aabb144f9a3ebeac6cff  nueva.apk' | sha256sum -c -
-      - name: Instalar, actualizar sin desinstalar y comprobar el arranque
+      - name: Verificar la actualización publicada y probar la corrección COP en una instalación de ensayo
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
@@ -142,13 +142,14 @@ jobs:
                 Intent intent=new Intent(Intent.ACTION_MAIN).setClassName("co.nexus.personal","co.nexus.personal.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 getContext().startActivity(intent);
                 visible("Tu panorama");
+                visible("Inversiones");
                 tap("Inversiones");
                 tap("Registrar inversión");
                 visible("Capital invertido en COP");
                 visible("Valor actual en COP");
                 screen=new StringBuilder();
                 if(search(ui.getRootInActiveWindow(),"deuda",0)!=null) throw new AssertionError("El formulario mezcla deudas");
-                b.putString("resultado","PASS Nexus Personal 1.1.1 - Inversiones - capital y valor actual en COP");
+                b.putString("resultado","PASS Nexus Personal 1.1.2 - Inversiones - capital y valor actual en COP");
                 finish(Activity.RESULT_OK,b);
               } catch(Throwable err) {
                 b.putString("fallo",err.toString());
@@ -175,6 +176,32 @@ jobs:
           zipalign -f 4 test.apk runner.apk
           keytool -genkeypair -keystore "$RUNNER_TEMP/runner.p12" -alias test -keyalg RSA -dname 'CN=Prueba local' -storepass android -validity 1
           apksigner sign --ks "$RUNNER_TEMP/runner.p12" --ks-pass pass:android runner.apk
+          # Solo para probar antes de publicar. Se mantienen la firma y el APK de distribución fuera del ejecutor.
+          # Las clases, la página y los archivos JS deben coincidir con los de la versión 1.1.2.
+          unzip -q nueva.apk -d ensayo
+          (
+          cd ensayo
+          sed -i 's/maximumFractionDigits:0/minimumFractionDigits:0,maximumFractionDigits:0/' assets/engine.js
+          sed -i 's/Versión 1[.]1[.]1/Versión 1.1.2/' assets/app.js
+          sha256sum -c - <<'SUMAS'
+          ea32fd7a3176d9cfbdd95962110ba023204bafe05c470273093ee7351c373113  assets/app.js
+          fd99eac3ec031590e1d94efe9db5df11f3503c2a82e22b0493253ffd5bab149a  assets/engine.js
+          1f4b1d50d4aee0e02b240ee44a835ebacc681de56cb0921b8086b2b079263c8f  assets/index.html
+          82fbe8b5eb3b7456ad5fd6a17a4d5b95b5c9114de5552b2d2b1595b1919da58c  assets/style.css
+          608d26ab4ecb79fc9f1c1353a1a16839444ab262db577e682f64b579bdfc080a  classes.dex
+          615647dcd0e01eeb7022f6cccd6179de4000c227e4c00470f1642f06c17c6695  resources.arsc
+          ff0eb9dc9ca16b3153c8ad6877f7377b40e0d6828664445f5a06fa280785231b  res/drawable/ic_nexus.xml
+          SUMAS
+          zip -q -0 -r ../base.apk AndroidManifest.xml assets classes.dex res resources.arsc
+          )
+          zipalign -f 4 base.apk ensayo.apk
+          apksigner sign --ks "$RUNNER_TEMP/runner.p12" --ks-pass pass:android ensayo.apk
+          # Emulador desechable sin datos personales.
+          adb uninstall co.nexus.personal
+          adb install ensayo.apk
+          adb shell am start -W -n co.nexus.personal/.MainActivity | grep 'Status: ok'
+          sleep 4
+          adb shell am force-stop co.nexus.personal
           adb install runner.apk
           adb shell am instrument -w co.nexus.validacion/.Check | tee resultado.txt
-          grep -F 'resultado=PASS Nexus Personal 1.1.1' resultado.txt
+          grep -F 'resultado=PASS Nexus Personal 1.1.2' resultado.txt
